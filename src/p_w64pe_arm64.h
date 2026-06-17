@@ -51,9 +51,16 @@ public:
     virtual const int *getFilters() const override;
 
     virtual bool needForceOption() const override;
+    virtual void buildLoader(const Filter *ft) override;
+    virtual void addStubImports() override;
+    virtual void defineSymbols(unsigned ncsection, unsigned upxsection, unsigned sizeof_oh,
+                               unsigned isize_isplit, unsigned s1addr) override;
     virtual void setOhDataBase(const pe_section_t *) override {}
+    virtual void setOhHeaderSize(const pe_section_t *osection) override;
 
     virtual tribool canPack() override;
+    void pack(OutputFile *fo) override;
+
 
 protected:
     virtual Linker *newLinker() const override;

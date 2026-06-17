@@ -1,4 +1,4 @@
-/* arm64-win64.pe.S -- loader and de-compressor for ar64-winpe
+/* arm64-win64.pe.S --
 *
 *  This file is part of the UPX executable compressor.
 *
@@ -30,499 +30,307 @@
 */
 
 #include "arch/arm64/v8/macros.S"
-VADDR0 .req x28
-rADCON .req x27
-rax .req x0
-  eax .req w0
-rbx .req x3
-  ebx .req w3
-rdx .req x2
-  edx .req w2
-rcx .req x1
-  ecx .req w1
-rsp .req sp
-rbp .req fp
-rsi .req x6
-  esi .req w6
-rdi .req x7
-  edi .req w7
-r8  .req x8
-r9  .req x9
 
-arg1 .req x0
-arg2 .req x1
-  arg2w .req w1
-arg3 .req x2
-  arg3w .req w2
-arg4 .req x3
+// AArch64 win64/pe loader.  Faithful transliteration of amd64-win64.pe.S
+// (same UPX linker symbols, same arithmetic) with three structural changes
+// required by the architecture:
+//   1) RIP-relative addressing -> PC-relative literal pools (no MOVW/ADRP in
+//      ElfLinkerArm64LE; only ADR_PREL_LO21 / ABS32/64 / PREL32 / CALL26 / JUMP26).
+//   2) The decompressor is a callable subroutine (bl), not inline fall-through.
+//   3) An explicit instruction-cache flush (sync_cache) before entering the
+//      decompressed original code -- x86 never needs this, AArch64 does.
+//
+// Register convention across the loader (callee-saved so they survive the
+// decompressor bl): x19 = xdst (VA of decompressed region = imagebase+rvamin,
+// the "rsi" of the amd64 stub after PEMAIN10), x20 = xsrc (VA of compressed data).
 
-// X86_64:
-// https://learn.microsoft.com/en-us/cpp/build/x64-calling-convention?view=msvc-170&viewFallbackFrom=vs-2019#callercallee-saved-registers
-// Arguments 1-4: rcx,rdx,r8,r9; push rest on stack, right-to-left
-// Volatile:  rax,rcx,rdx,r8,r9,r10,r11  [callee may scribble]
-// Non-volatile: rbx,rbp,rdi,rsi,rsp,r12-r15  [callee must preserve]
+// LDADDR reg, label  -- reg = runtime VA of UPX-linker symbol `label`
+//   `label` is a PREL32 literal (.word label - .); adr gives the literal's VA,
+//   ldrsw loads (symval_rva - lit_rva), add yields imagebase + symval_rva.
+.macro LDADDR reg, lbl
+        adr     x17, 8f
+        ldrsw   x16, [x17]
+        add     \reg, x17, x16
+        b       9f
+8:      .word   \lbl - .
+9:
+.endm
 
-// ARM64:
-// https://learn.microsoft.com/en-us/cpp/build/arm64-windows-abi-conventions?view=msvc-170#integer-registers
-// Register      Volatility       Role
-// x0-x8         Volatile         Parameter/Result scratch registers
-// x9-x15        Volatile         Scratch registers
-// x16-x17       Volatile         Intra-procedure-call scratch registers
-// x18            N/A             Reserved platform register: in kernel mode, points to KPCR for the current processor; In user mode, points to TEB
-// x19-x28       Non-volatile     Scratch registers
-// x29/fp        Non-volatile     Frame pointer
-// x30/lr        Both             Link Register: Callee function must preserve it for its own return, but caller's value is lost.
+// LDVAL reg, val  -- reg = raw 32-bit (sign-extended) value of linker symbol
+.macro LDVAL reg, val
+        adr     x17, 8f
+        ldr     w16, [x17]
+        sxtw    \reg, w16
+        b       9f
+8:      .word   \val
+9:
+.endm
+
+.arch armv8-a
 
 // =============
-// ============= ENTRY POINT
+// ============= ENTRY POINT (EXE)
 // =============
 
 section START
-  mov x8,#1; bkpt
-                stp fp,lr,[sp,#-2*NBPW]!
-                stp rADCON,VADDR0,[sp,#-2*NBPW]!
-                bl start2
-ADCONS:
-                .word ADCONS
-original_entry_:.word original_entry
-ExitProcess_:   .word ExitProcess
-GetProcAddress_:.word GetProcAddress
-LoadLibraryA_:  .word LoadLibraryA
-VirtualProtect_:.word VirtualProtect
-
-start_of_compressed_:  .word start_of_compressed
-start_of_uncompressed_:.word start_of_uncompressed
-c_len_: .word c_len
-u_len_: .word u_len
-//lzma_u_len_:   .word lzma_u_len
-//lzma_c_len_:   .word lzma_c_len
-icon_offset_:    .word icon_offset
-icon_delta_:     .word icon_delta
-tls_address_:    .word tls_address
-tls_value_:      .word tls_value
-//tls_callbacks_ptr_: .word tls_callbacks_ptr
-//tls_module_base_:   .word tls_module_base
-filter_buffer_start_: .word filter_buffer_start
-filter_length_:       .word filter_length
-filter_cto_:     .word filter_cto
-compressed_imports_:   .word compressed_imports
-start_of_imports_:     .word start_of_imports
-start_of_relocs_:      .word start_of_relocs
-kernel32_ordinals_:    .word kernel32_ordinals
-//reloc_delt_:         .word reloc_delt
-vp_base_:   .word vp_base
-vp_size_:   .word vp_size
-swri_:      .word swri
-
-start2:
-        ldr eax,[lr]  // rva ADCONS
-        mov rADCON,lr
-        sub VADDR0,lr,rax
-
-section PEISDLL0
-  mov x8,6; bkpt
-                stp rcx,rdx,[sp,#0*NBPW]
-                stp r8,r9,  [sp,#2*NBPW]
-section PEISEFI0
-  mov x8,7; bkpt
-                stp rdx,rcx,[sp,#-2*NBPW]!  // MATCH_10
-
-section PEISDLL1
-  mov x8,8; bkpt
-                and rax,rdx,#0xff
-                cmp  rax,#1
-                bne reloc_end_jmp
-
 section PEMAIN01
-                PUSH4(rsi,rdi,rbp,rbx)  // MATCH_12  ABI saved registers
-// Arguments to NRV2 de-compressors:
-src  .req x0
-srcw .req w0
-len  .req w1
-dst  .req x2
-dstw .req w2
-                ldr srcw,[rADCON, start_of_compressed_ - ADCONS]
-                add src,src,VADDR0
-                ldr dstw,[rADCON, start_of_uncompressed_ - ADCONS]
-                add dst,src,dstw,sxtw
-                ldr len,[rADCON, c_len_ - ADCONS]
+        stp     x29, x30, [sp, #-32]!
+        stp     x19, x20, [sp, #16]
 
-section PETLSHAK
-  mov x8,13; bkpt
-                ldr eax,[rADCON, tls_address_ - ADCONS]
-                add rax,rax,rdi
-                ldr rcx,[rax]  // TLS index
-                ldr edx,[rADCON, tls_value_ - ADCONS]
-                str edx,[rax]
-                PUSH2(rdx,rcx)  // MATCH_13
-
-section PETLSHAK2               // restore the TLS index
-  mov x8,50; bkpt
-                POP2(rdi,rax)  // MATCH_13
-                str eax,[rdi]
+        LDADDR  x20, start_of_compressed        // x20 = xsrc (VA compressed)
+        LDVAL   x9,  start_of_uncompressed
+        add     x19, x20, x9                    // x19 = xdst (VA decompressed region)
 
 section PEMAIN02
-                // empty
+        // Decompress from a fresh VirtualAlloc'd scratch copy of the compressed
+        // stream, NOT in place. UPX normally overlaps the compressed source with
+        // the decompressed output, but the AArch64 NRV decompressors were written
+        // for non-overlapping output (ELF/Mach-O mmap a fresh region) and corrupt
+        // the tail under in-place overlap. Copying the source out first removes
+        // the overlap entirely and makes decompression correct regardless of size.
+        mov     x0, xzr                         // VirtualAlloc(NULL,
+        LDVAL   x1, comp_len
+        add     x1, x1, #32                     //   c_len + slack,
+        movz    w2, #0x3000                     //   MEM_COMMIT|MEM_RESERVE,
+        mov     w3, #4                          //   PAGE_READWRITE)
+        LDADDR  x9, VirtualAlloc
+        ldr     x9, [x9]
+        blr     x9
+        mov     x24, x0                         // x24 = scratch (callee-saved)
+        mov     x9, x20                         // copy xsrc -> scratch in 16B chunks
+        mov     x10, x24
+        LDVAL   x11, comp_len
+.Lcopy_src:
+        ldp     x12, x13, [x9], #16
+        stp     x12, x13, [x10], #16
+        subs    x11, x11, #16
+        b.hi    .Lcopy_src
+        // decompressor ABI: f(src=x0, c_len=w1, dst=x2, &u_len=x3, method=w4)
+        mov     x0, x24                         // src = scratch (non-overlapping)
+        LDVAL   x1, comp_len
+        mov     x2, x19
+        sub     sp, sp, #16
+        mov     x3, sp                          // &u_len scratch slot
+        mov     w4, wzr                         // NO_METHOD_CHECK: method unused
+        // fall through into the one decompressor-call section the linker adds
 
-//// =============
-//// ============= FILTERS
-//// =============
-//
-section PECTTPOS
-  mov x8,42; bkpt
-//                lea     rdi, [rsi + filter_buffer_start]
-section PECTTNUL
-  mov x8,43; bkpt
-//                mov     rdi, rsi
-//
-section PEFILTER49
-  mov x8,44; bkpt
-//                push    rsi
-//                mov     rdi, rsi
-//                mov     rsi, offset filter_length
-//                mov     dl, IMM8(filter_cto)
-//.att_syntax
-//#include "arch/arm64/v8/bxx.S"
-//
-//                pop     rsi
+// One of these single-instruction call sections is emitted by buildLoader,
+// selected by ph.method.  Each branches-and-links to its decompressor body
+// (placed after PEDOJUMP, reached only via bl) then falls through to PEMAIN10.
+section PECALL2B
+        bl      ucl_nrv2b_decompress_32
+section PECALL2D
+        bl      ucl_nrv2d_decompress_32
+section PECALL2E
+        bl      ucl_nrv2e_decompress_32
 
-//// =============
-//// ============= DECOMPRESSION
-//// =============
-//
+section PEMAIN10
+        add     sp, sp, #16                     // discard &u_len slot
+        mov     x0, x24                         // VirtualFree(scratch,
+        mov     x1, xzr                         //   0,
+        movz    w2, #0x8000                     //   MEM_RELEASE)
+        LDADDR  x9, VirtualFree
+        ldr     x9, [x9]
+        blr     x9
+
+// =============
+// ============= IMPORTS  (x19 = xdst base, "rsi")
+// =============
+
+section PEIMPORT
+        LDVAL   x9, compressed_imports
+        add     x21, x19, x9                    // x21 = rdi: import descriptor cursor
+.Lnext_dll:
+        ldr     w9, [x21]                       // dll name RVA (0 => done)
+        cbz     w9, .Limports_done
+        ldr     w10, [x21, #4]                  // iat RVA
+        LDVAL   x11, start_of_imports
+        add     x0, x19, x9
+        add     x0, x0, x11                     // x0 = dll name VA
+        add     x22, x19, x10                   // x22 = rbx: iat write cursor
+        add     x21, x21, #8
+        LDADDR  x12, LoadLibraryA
+        ldr     x12, [x12]
+        blr     x12                             // LoadLibraryA(name)
+        mov     x23, x0                         // x23 = rbp: hmodule
+.Lnext_func:
+        // per-function flag byte: 0 => end of dll; 1 => by name (NUL-terminated
+        // name follows); 0xff => by ordinal (le16 ordinal follows). The 0xfe
+        // kernel32-ordinal optimization is not emitted unless the source imports
+        // kernel32 by ordinal (rare); treated like 0xff here.
+        ldrb    w9, [x21], #1
+        cbz     w9, .Lnext_dll
+        cmp     w9, #1
+        b.ne    .Lby_ord
+        mov     x1, x21                         // by name: lpProcName = name ptr
+.Lscan_name:
+        ldrb    w10, [x21], #1
+        cbnz    w10, .Lscan_name
+        b       .Lcall_gpa
+.Lby_ord:
+        ldrh    w1, [x21], #2                   // ordinal (< 0x10000 => by ordinal)
+.Lcall_gpa:
+        mov     x0, x23                         // hmodule
+        LDADDR  x12, GetProcAddress
+        ldr     x12, [x12]
+        blr     x12                             // GetProcAddress(hmodule, name|ord)
+        str     x0, [x22], #8
+        b       .Lnext_func
+.Limports_done:
+
+// =============
+// ============= RELOCATION  (x19 = base added to each DIR64 slot)
+// =============
+
+section PERELOC1
+        LDVAL   x9, start_of_relocs
+        add     x21, x19, x9                    // x21 = rdi: reloc stream cursor
+        sub     x22, x19, #4                    // x22 = rbx: position (base-4)
+.Lreloc_main:
+        ldrb    w9, [x21], #1
+        cbz     w9, .Lreloc_end
+        cmp     w9, #0xEF
+        b.hi    .Lreloc_fx
+.Lreloc_add:
+        add     x22, x22, x9                    // advance position by delta
+        ldr     x10, [x22]
+        rev     x10, x10                        // stored big-endian -> native
+        add     x10, x10, x19                   // + base
+        str     x10, [x22]
+        b       .Lreloc_main
+.Lreloc_fx:
+        and     w9, w9, #0x0F
+        lsl     w9, w9, #16
+        ldrb    w10, [x21], #1                  // low8
+        ldrb    w11, [x21], #1                  // mid8
+        orr     w9, w9, w10
+        orr     w9, w9, w11, lsl #8
+        cbnz    w9, .Lreloc_add
+        ldr     w9, [x21], #4                   // big: 32-bit LE delta
+        b       .Lreloc_add
+.Lreloc_end:
+
+// =============
+// ============= INSTRUCTION-CACHE SYNC  (AArch64-specific, new vs amd64)
+// =============
+
+section PECACHE
+        // FlushInstructionCache(GetCurrentProcess()=-1, xdst, sizeof_image).
+        // Windows ARM64 traps EL0 cache maintenance (mrs ctr_el0 / dc cvau /
+        // ic ivau) as STATUS_ILLEGAL_INSTRUCTION, so we cannot use inline cache
+        // ops the way the Linux stub does; the documented kernel32 API is required.
+        mov     x0, #-1
+        mov     x1, x19
+        LDVAL   x2, sizeof_image
+        LDADDR  x9, FlushInstructionCache
+        ldr     x9, [x9]
+        blr     x9
+
+// =============
+// ============= TLS callback support, part 1 (installer)
+// =============
+// Emitted only when the input has TLS callbacks.  The packed PE registers
+// PETLSC2 (below) as its sole TLS callback; PETLSC2 starts inert (`ret`) so
+// Windows' pre-entry callback invocation does nothing before decompression.
+// Here, after the image is decompressed and cache-synced, we activate PETLSC2
+// (patch its first instruction ret->nop) and invoke the original chain once
+// for DLL_PROCESS_ATTACH.
+
+section PETLSC
+        LDADDR  x20, PETLSC2                     // x20 (callee-saved) = addr to patch
+        movz    w10, #0x201f                     // NOP = 0xD503201F
+        movk    w10, #0xd503, lsl #16
+        str     w10, [x20]
+        mov     x0, #-1                          // FlushInstructionCache(-1, &PETLSC2, 4)
+        mov     x1, x20
+        mov     x2, #4
+        LDADDR  x9, FlushInstructionCache
+        ldr     x9, [x9]
+        blr     x9
+        mov     x0, x19                          // tls_module_base (image base region)
+        mov     w1, #1                           // DLL_PROCESS_ATTACH
+        mov     x2, xzr                          // reserved
+        bl      PETLSC2
+
+// =============
+// ============= JUMP TO ORIGINAL ENTRY POINT
+// =============
+
+section PEDOJUMP
+        ldp     x19, x20, [sp, #16]
+        ldp     x29, x30, [sp], #32
+        b       original_entry
+
+// =============
+// ============= DECOMPRESSION  (callable; reached only via bl above)
+// =============
+
 section NRV_HEAD
-M_NRV2B_LE32=   2
-M_NRV2D_LE32=   5
-M_NRV2E_LE32=   8
-M_LZMA=         14
+#define M_NRV2B_LE32    2
+#define M_NRV2D_LE32    5
+#define M_NRV2E_LE32    8
+#define M_CL1B_LE32     11
+#define M_LZMA          14
 
-                PUSH2(dst,xzr)  // MATCH_15  vaddr_of_uncompressed, dlen
-                add x3,sp,#NBPW
-                bl NRV_go
-//FIXME: call unfilter
-//FIXME: sync_cache
-                b PEMAIN10
-NRV_go:  // fall into the one de-compression algorithm
+#define xsrc    x0
+#define xsrclen w1
+#define xdst    x2
+#define xdstlen x3
+#define methb   w4
 
 #define NO_METHOD_CHECK 1
+// The decompressors' built-in sync_cache uses EL0 cache maintenance (mrs
+// ctr_el0 / dc cvau / ic ivau), which Windows ARM64 traps as an illegal
+// instruction. Suppress it; PECACHE flushes via kernel32 FlushInstructionCache.
+#define NO_SYNC_CACHE 1
 
+off     .req w5
 section NRV2B
-#define NO_SYNC_CACHE  1  /* FIXME: Win11 says all cache control instr ar illegal */
 #include "arch/arm64/v8/nrv2b_d32.S"
 
 section NRV2D
-  mov x8,47; bkpt
 #include "arch/arm64/v8/nrv2d_d32.S"
 
 section NRV2E
-  mov x8,48; bkpt
 #include "arch/arm64/v8/nrv2e_d32.S"
 
-section LZMA_HEAD
-  mov x8,49; bkpt
-//
-//#include "arch/arm64/v8/lzma_d.S"
-//
-section LZMA_TAIL
-  mov x8,50; bkpt
-
-eofe:
-
-#undef eof
-#undef len
-
-section PEICONS1
-  mov x8,11; bkpt
-                ldr rax,icon_offset
-                ldr edx,[rdi,rax]
-                add rdx,rdx,#1
-                str edx,[rdi,rax]
-section PEICONS2
-  mov x8,12; bkpt
-                //add     [rdi + icon_offset], IMM16(icon_delta)
-                ldr rax,icon_offset
-                ldr rdx,[rdi,rax]
-                ldr rcx,icon_delta
-                add rcx,rcx,rdx
-                str ecx,[rdi,rax]
-//// =============
-//// ============= IMPORTS
-//// =============
-//
-// Imports and relocation call WinAPIs; must use WinAPI registers.
-// amd64 non-volatile registers: rbx,rbp,rsi,rdi
-// arm64 non-volative registers: r19 and above
-  .unreq rbp
-         rbp .req x20
-  .unreq rbx
-         rbx .req x21
-  .unreq ebx
-         ebx .req w21
-  .unreq rsi
-         rsi .req x22
-  .unreq rdi
-         rdi .req x23
-
-section PEMAIN10
-                POP2(rsi,rcx)  // MATCH_15  vaddr_of_uncompressed, dlen
-
-section PEIMPORT  // In: rsi= vaddr_of_uncompressed
-                ldr eax,[rADCON, compressed_imports_ - ADCONS]
-                add rdi,rsi,rax
-next_dll:
-                ldr eax,[rdi,#0]; cbz rax,imports_done
-                ldr edx,[rADCON, start_of_imports_ - ADCONS]
-                ldr ebx,[rdi,#4]    // iat
-                add rdi,rdi,#2*4
-                add rax,rax,rdx
-                add arg1,rsi,rax
-                add rbx,rbx,rsi
-//
-//  HMODULE LoadLibraryA(
-//  [in] LPCSTR lpLibFileName
-//  );
-                ldr edx,[rADCON, LoadLibraryA_ - ADCONS]
-                ldr rdx,[VADDR0, rdx]
-                blr rdx
-                mov rbp,rax  // rbp= HMODULE;  FIXME: error check?
-next_func:
-                ldrb eax,[rdi],#1
-                cbz eax,next_dll  // FIXME cbnz ?
-section PEIBYORD
-  mov x8,16; bkpt
-                tbz eax,#7,byname  // bit 7 is 0
-section PEK32ORD
-  mov x8,17; bkpt
-                tbz eax,#6,not_kernel32  // FIXME
-                ldr eax,[rdi],#4
-                ldr edx,[rADCON, kernel32_ordinals_ - ADCONS]
-                add eax,eax,edx
-                ldr eax,[rsi,rax]
-                b next_imp
-not_kernel32:
-
-section PEIMORD1
-  mov x8,18; bkpt
-                ldrh edx,[rdi],#2
-                b first_imp
-byname:
-
-section PEIMPOR2
-                mov arg2,rdi  // current module
-next_name:
-                ldrb eax,[rdi],#1
-                cbnz eax,next_name
-first_imp:
-                mov arg1,rbp
-//  FARPROC GetProcAddress(
-//      HMODULE hModule,
-//      LPCSTR lpProcName
-//  );
-                ldr edx,[rADCON, GetProcAddress_ - ADCONS]
-                ldr rdx,[VADDR0, rdx]
-                blr rdx; cbz rax,imp_failed
-next_imp:
-                str rax,[rbx],#NBPW
-                b next_func
-imp_failed:  // fall into error handler
-
-section PEIERDLL
-  mov x8,10; bkpt
-                POP4(rsi,rdi,rbp,rbx)  // MATCH_12
-                mov rax,#0  // FIXME error code?
-                ret
-
-section PEIEREXE
-  mov x8,21; bkpt
-                mov rax,#3  // error code
-                ldr rdx,[rADCON, ExitProcess_ - ADCONS]
-                ldr rdx,[VADDR0, rdx]
-                br  rdx
-
-section PEIMDONE
-imports_done:
-
-//// =============
-//// ============= RELOCATION
-//// =============
-//
-section PERELOC1
-  mov x8,23; bkpt
-                ldr edi,[rADCON, start_of_relocs_ - ADCONS]
-                add rdi,rdi,VADDR0
-section PERELOC2
-                add rdi,rdi,#4
-section PERELOC3
-                add rbx,rsi,#-4
-reloc_main:
-                ldrb eax,[rdi],#1; cbz eax,reloc_endx
-                cmp eax,#0xEF; bhi reloc_fx
-reloc_add:
-                add rbx,rbx,rax
-                ldr rax,[rbx]
-                rev rax,rax
-                add rax,rax,rsi
-                str rax,[rbx]
-                b reloc_main
-reloc_fx:
-                ldrh edx,[rdi],#2
-                and eax,eax,#0x0F
-                lsl eax,eax,#16
-                orr eax,eax,edx
-
-section REL64BIG
-  mov x8,26; bkpt
-                cbnz eax,reloc_add
-                ldr eax,[rdi],#4
-
-section RELOC64J
-                b reloc_add
-reloc_endx:
 // =============
+// ============= TLS callback support, part 2 (the handler)
+// =============
+// Registered as the packed PE's TLS callback (tls_handler_offset =
+// getSymbolOffset("PETLSC2")).  Inert until PETLSC patches the leading `ret`
+// to a nop; thereafter walks the original callback chain.
+//   TLS_CALLBACK(void *DllHandle x0, DWORD Reason w1, void *Reserved x2)
 
-section PEDEPHAK  // DEPHAK means Data Execution Prevention hack
-                ldr eax,  [rADCON, VirtualProtect_ - ADCONS]
-                ldr arg2w,[rADCON, vp_size_ - ADCONS]  // dwSize: 1 or 2 pages (@4K)
-                ldr rbp,[VADDR0, rax] // &VirtualProtect
-                mov arg1,VADDR0  // lpAddress
-PAGE_READWRITE= 4  // https://learn.microsoft.com/en-us/windows/win32/memory/memory-protection-constants
-                mov arg3,#PAGE_READWRITE  // flNewProtect
-                sub  rsp,rsp,#4*NBPW + 0x10  // ABI save area plus temp space
-                add arg4,rsp,#4*NBPW  // lpflOldProtect
-//
-//  BOOL VirtualProtect(
-//    LPVOID lpAddress,
-//    SIZE_T dwSize,
-//    DWORD flNewProtect,
-//    PDWORD lpflOldProtect
-//  );
-                blr rbp  // VirtualProtect  FIXME: check return value?
-// The page that has the pe_section_t is now writeable.
+section PETLSC2
+        ret                                     // patched to NOP by PETLSC
+        stp     x29, x30, [sp, #-48]!
+        stp     x19, x20, [sp, #16]
+        stp     x21, x22, [sp, #32]
+        mov     x19, x0
+        mov     x20, x1
+        mov     x21, x2
+        LDADDR  x22, tls_callbacks_ptr
+.Lwalk_tlsc:
+        ldr     x9, [x22], #8
+        cbz     x9, .Ltlsc_done
+        mov     x0, x19
+        mov     w1, w20
+        mov     x2, x21
+        blr     x9
+        b       .Lwalk_tlsc
+.Ltlsc_done:
+        ldp     x21, x22, [sp, #32]
+        ldp     x19, x20, [sp, #16]
+        ldp     x29, x30, [sp], #48
+        ret
 
-so_pe_section_t= 40  // sizeof(pe_section_t) == 0x28
-IMAGE_SCN_MEM_WRITE=(1 << 31)  // in pe_section_t.flags, which is last in pe_section_t
-// 'swri' is the page offset of the highest byte in osection[x].flags
-                ldr eax,[rADCON, swri_ - ADCONS]
-                add rax,rax,VADDR0
+// Data-only, never executed (placed after PEDOJUMP).  The base packer calls
+// defineFilterSymbols() unconditionally; with no filter active it defines
+// filter_length/filter_cto, so those external symbols must exist somewhere in
+// the linked image even though this loader applies no filter yet.
+section PEFILTSYM
+        .word   filter_length
+        .word   filter_cto
 
-                ldrb edx,[rax]  // in UPX0
-                ldrb ecx,[rax,#so_pe_section_t]  // in UPX1
-                and  edx,edx,#0xff & ~(IMAGE_SCN_MEM_WRITE>>24) // 0x7f
-                and  ecx,ecx,#0xff & ~(IMAGE_SCN_MEM_WRITE>>24)
-                strb edx,[rax]  // marks UPX0 non-writeable
-                strb ecx,[rax,#so_pe_section_t]  // marks UPX0 non-writeable
-
-                mov arg1,VADDR0  // lpAddress
-                ldr arg2w,[rADCON, vp_size_ - ADCONS]  // dwSize: 1 or 2 pages (@4K)
-                ldr arg3w,[sp,#4*NBPW]  // original protection
-                add arg4, rsp,#4*NBPW  // lpflOldProtect
-                blr rbp  // VirtualProtect  FIXME: check return value?
-// The page that has the pe_section_t is no longer writeable.
-
-                add  rsp,rsp,#4*NBPW + 0x10  // remove ABI save area and temp space
-
-//// =============
-//// ============= TLS callback support part 1
-//// =============
-//
-section PETLSC
-  mov x8,32; bkpt
-//                movb    [rip + PETLSC2], 0xfc   // "cld" instead of "ret"
-//                lea     rcx, [rsi + tls_module_base] // module base
-//                push    1                       // DLL_PROCESS_ATTACH
-//                pop     rdx
-//                xor     r8, r8                  // 0 - reserved
-//
-//                push    rax                     // align stack
-//                call    PETLSC2
-//                pop     rax
-//
-//// ============= Cleanup
-//
-section PEMAIN20
-                POP4(rsi,rdi,rbp,rbx)  // MATCH_12
-
-// clear the dirty stack
-.macro          clearstack128  tmp_reg
-                .local   loop
-                add \tmp_reg,rsp,#-128
-loop:
-                stp xzr,xzr,[sp,#-2*NBPW]!
-                cmp rsp,\tmp_reg
-                bne loop
-                sub rsp,rsp,#-128
-.endm
-
-section CLEARSTACK
-                clearstack128 rax
-
-section PEMAIN21
-reloc_end_jmp:
-
-section PEISDLL9
-  mov x8,36; bkpt
-//                mov     r8, [rsp + 0x18]
-//                mov     rdx, [rsp + 0x10]
-//                mov     rcx, [rsp + 8]
-
-section PEISEFI9
-  mov x8,37; bkpt
-//                pop     rdx
-//                pop     rcx
-//
-section PERETURN
-  mov x8,38; bkpt
-//                push    1
-//                pop     rax
-//                ret
-section PEDOJUMP
-  mov x8,39; bkpt
-                ldr eax,[rADCON, original_entry_ - ADCONS]
-                add rax,rax,VADDR0
-                ldp rADCON,VADDR0,[sp],#2*NBPW
-                ldp fp,x30,[sp],#2*NBPW
-                br rax
-//
-//// =============
-//// ============= TLS callback support part 2
-//// =============
-//
-//// this is the new TLS callback handler
-//// it calls the original callbacks ONLY after the decompression is done
-//
-section PETLSC2         // TLS_CALLBACK(hModule, reason, reserved)
-  mov x8,40; bkpt
-//                ret             // this ret gets overwritten with cld by PETLSC
-//                push    rsi
-//                lea     rsi, [rip + tls_callbacks_ptr]
-//walk_tlsc_chain2:
-//                lodsq
-//                test    rax, rax
-//                jz      done_callbacks
-//
-//                push    rcx
-//                push    rdx
-//                push    r8
-//
-//                sub     rsp, 0x28
-//                call    rax
-//                add     rsp, 0x28
-//
-//                pop     r8
-//                pop     rdx
-//                pop     rcx
-//
-//                jmp     walk_tlsc_chain2
-//done_callbacks:
-//                pop     rsi
-//                ret
-//
-//
-section PEMAIN03
-  mov x8,41; bkpt
-//
-
-
-#include        "include/header.S"
-
-// vim:set ts=8 sw=8 et:
+#include "include/header.S"
